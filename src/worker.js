@@ -5,6 +5,7 @@ const DEFAULT_ENDPOINT = "https://api.xingchiapi.com/v1/responses";
 const DEFAULT_MODEL = "gpt-6.1-sol";
 const UPSTREAM_USER_AGENT = "codex_cli_rs/0.178.0";
 const UPSTREAM_ACTOR = "local-image-extension";
+const UPSTREAM_ORIGINATOR = "codex_cli_rs";
 const INSTRUCTIONS =
   "Ты — полезный ассистент. Всегда отвечай на русском языке, если пользователь явно не попросил ответить на другом языке. Пиши понятно и по делу.";
 
@@ -368,22 +369,44 @@ function resolveConfig(settings, env) {
   };
 }
 
-function upstreamErrorMessage(status, kind = "chat") {
+function extractUpstreamDetail(raw, limit = 300) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  let detail = text;
+  try {
+    const parsed = JSON.parse(text);
+    const candidate =
+      parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? parsed?.detail ?? "";
+    if (typeof candidate === "string" && candidate.trim()) detail = candidate.trim();
+    else if (candidate && typeof candidate === "object") detail = JSON.stringify(candidate);
+    else if (parsed?.code) detail = String(parsed.code);
+  } catch {
+    // Ответ не JSON — показываем как есть.
+  }
+  return detail.replace(/\s+/g, " ").slice(0, limit);
+}
+
+function upstreamErrorMessage(status, kind = "chat", detail = "") {
+  let message;
   if (status === 401 || status === 403) {
-    return `Сервис модели отклонил запрос (код ${status}). Проверьте ключ API и доступ к модели.`;
+    message = `Сервис модели отклонил запрос (код ${status}). Проверьте ключ API и доступ к модели.`;
+  } else if (status === 404) {
+    message =
+      kind === "models"
+        ? "Список моделей недоступен по этому адресу (код 404). Введите ID модели вручную."
+        : "Адрес API не найден (код 404). Проверьте эндпоинт в настройках.";
+  } else if (status === 429) {
+    message = "Слишком много запросов. Подождите немного и повторите.";
+  } else if (status === 400 || status === 422) {
+    message =
+      kind === "models"
+        ? `Сервис отклонил запрос списка моделей (код ${status}). Проверьте ключ и адрес API.`
+        : `Сервис модели отклонил запрос (код ${status}). Проверьте ID модели, ключ и адрес API.`;
+  } else {
+    message = `Сервис модели временно недоступен (код ${status}). Попробуйте ещё раз.`;
   }
-  if (status === 404) {
-    return kind === "models"
-      ? "Список моделей недоступен по этому адресу (код 404). Введите ID модели вручную."
-      : "Адрес API не найден (код 404). Проверьте эндпоинт в настройках.";
-  }
-  if (status === 429) return "Слишком много запросов. Подождите немного и повторите.";
-  if (status === 400 || status === 422) {
-    return kind === "models"
-      ? `Сервис отклонил запрос списка моделей (код ${status}). Проверьте ключ и адрес API.`
-      : `Сервис модели отклонил запрос (код ${status}). Проверьте ID модели, ключ и адрес API.`;
-  }
-  return `Сервис модели временно недоступен (код ${status}). Попробуйте ещё раз.`;
+  const text = extractUpstreamDetail(detail);
+  return text ? `${message} Ответ сервиса: ${text}` : message;
 }
 
 function extractModelIds(payload) {
@@ -417,6 +440,7 @@ async function handleModels(request, env) {
         Authorization: `Bearer ${config.apiKey}`,
         "User-Agent": UPSTREAM_USER_AGENT,
         "x-openai-actor-authorization": UPSTREAM_ACTOR,
+        Originator: UPSTREAM_ORIGINATOR,
         Accept: "application/json",
       },
     });
@@ -428,7 +452,7 @@ async function handleModels(request, env) {
   if (!upstream.ok) {
     const detail = await upstream.text().catch(() => "");
     console.error("API списка моделей вернул ошибку:", upstream.status, detail.slice(0, 400));
-    return json({ error: upstreamErrorMessage(upstream.status, "models") }, 502);
+    return json({ error: upstreamErrorMessage(upstream.status, "models", detail) }, 502);
   }
 
   let payload;
@@ -489,7 +513,13 @@ function createEventStream(format) {
   const fail = (controller, detail) => {
     failed = true;
     if (detail) console.error("API сообщил об ошибке в потоке:", String(detail).slice(0, 500));
-    send(controller, { type: "error", error: "Модель не смогла завершить ответ. Проверьте настройки и попробуйте ещё раз." });
+    const text = String(detail || "").replace(/\s+/g, " ").trim().slice(0, 300);
+    send(controller, {
+      type: "error",
+      error: text
+        ? `Модель не смогла завершить ответ. Ответ сервиса: ${text}`
+        : "Модель не смогла завершить ответ. Проверьте настройки и попробуйте ещё раз.",
+    });
   };
 
   const dispatch = (controller, payload) => {
@@ -637,6 +667,7 @@ async function handleChat(request, env) {
         "Content-Type": "application/json",
         "User-Agent": UPSTREAM_USER_AGENT,
         "x-openai-actor-authorization": UPSTREAM_ACTOR,
+        Originator: UPSTREAM_ORIGINATOR,
         Accept: "text/event-stream",
       },
       body: JSON.stringify(upstreamBody),
@@ -650,7 +681,7 @@ async function handleChat(request, env) {
   if (!upstream.ok || !upstream.body) {
     const detail = await upstream.text().catch(() => "");
     console.error("API вернул ошибку:", upstream.status, detail.slice(0, 500));
-    return json({ error: upstreamErrorMessage(upstream.status) }, 502);
+    return json({ error: upstreamErrorMessage(upstream.status, "chat", detail) }, 502);
   }
 
   const stream = upstream.body.pipeThrough(createEventStream(config.format));
@@ -677,6 +708,7 @@ async function routeApi(request, env, url) {
   if (path === "/api/auth/password") return method === "POST" ? handleChangePassword(request, env) : methodNotAllowed("POST");
   if (path === "/api/accounts") return method === "POST" ? handleCreateAccount(request, env) : methodNotAllowed("POST");
   if (path === "/api/models") return method === "POST" ? handleModels(request, env) : methodNotAllowed("POST");
+  if (path === "/api/chat") return method === "POST" ? handleChat(request, env) : methodNotAllowed("POST");
   if (path === "/api/chat") return method === "POST" ? handleChat(request, env) : methodNotAllowed("POST");
   return json({ error: "Не найдено." }, 404);
 }
