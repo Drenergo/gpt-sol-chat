@@ -6,6 +6,15 @@
   const REMOTE_ORIGIN = "https://gpt-sol-chat-7v8fhf.freebuff.site";
   const API_BASE = location.hostname.endsWith(".github.io") ? REMOTE_ORIGIN : "";
 
+  // Файлы сайта лежат в папке docs. На GitHub Pages они доступны сразу после
+  // коммита, даже если Worker ещё не перезапущен.
+  const PAGES_BASE = "https://drenergo.github.io/gpt-sol-chat/";
+  const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+  const FILE_BASE = LOCAL_HOSTS.includes(location.hostname) ? new URL("./", location.href).href : PAGES_BASE;
+  const UPLOAD_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+  const BLOCKED_UPLOAD_EXT = [".html", ".htm", ".xhtml", ".svg", ".xml"];
+  const MAX_UPLOAD_BYTES = 1024 * 1024;
+
   const DEFAULT_MODEL = "gpt-6.1-sol";
   const DEFAULT_ENDPOINT = "https://api.xingchiapi.com/v1/responses";
   const AUTH_KEY = "gpt61sol-auth-v2";
@@ -69,6 +78,20 @@
   const createAccountBtn = $("create-account-btn");
   const accountStatus = $("account-status");
 
+  const openFilesBtn = $("open-files");
+  const filesOverlay = $("files-overlay");
+  const filesPanel = $("files-panel");
+  const filesCloseBtn = $("files-close");
+  const filesListEl = $("files-list");
+  const filesEmptyEl = $("files-empty");
+  const uploadSection = $("upload-section");
+  const uploadForm = $("upload-form");
+  const uploadFileInput = $("upload-file");
+  const uploadTitleInput = $("upload-title");
+  const uploadDescriptionInput = $("upload-description");
+  const uploadBtn = $("upload-btn");
+  const uploadStatus = $("upload-status");
+
   const SPARK_SVG =
     '<svg viewBox="0 0 24 24" aria-hidden="true">' +
     '<path d="M12 2.5c.55 4.6 2.9 7.1 7.5 7.7-4.6.6-6.95 3.1-7.5 7.7-.55-4.6-2.9-7.1-7.5-7.7 4.6-.6 6.95-3.1 7.5-7.7Z" fill="currentColor"/>' +
@@ -87,6 +110,8 @@
   let pendingText = "";
   let models = [];
   let modelsScanSeq = 0;
+  let fileCatalog = [];
+  let catalogLoaded = false;
 
   /* ---------- Хранилище ---------- */
 
@@ -228,6 +253,7 @@
       controller = null;
     }
     closeSettings();
+    closeFiles();
     authScreen.hidden = false;
     appEl.hidden = true;
     loginPassword.value = "";
@@ -271,6 +297,7 @@
     userRole.textContent = roleLabel(session.user.role);
     userAvatar.textContent = login.slice(0, 1).toUpperCase();
     accountsSection.hidden = session.user.role !== "owner";
+    uploadSection.hidden = session.user.role !== "owner";
   }
 
   function currentModel() {
@@ -287,6 +314,7 @@
 
   function enterApp() {
     closeSettings();
+    closeFiles();
     hideLoginError();
     authScreen.hidden = true;
     appEl.hidden = false;
@@ -298,6 +326,10 @@
     renderAllMessages();
     setBusy(false);
     autoResize();
+    loadFileCatalog().then(() => {
+      renderFilesList();
+      if (session && !isSending && messages.length) renderAllMessages();
+    });
     srStatus.textContent = "Вход выполнен.";
   }
 
@@ -324,7 +356,170 @@
     });
   }
 
+  /* ---------- Файлы сайта ---------- */
+
+  function normalizeCatalog(list) {
+    const out = [];
+    const seen = new Set();
+    for (const item of Array.isArray(list) ? list : []) {
+      if (!item || typeof item.name !== "string") continue;
+      const name = item.name.trim();
+      if (!UPLOAD_NAME_RE.test(name) || seen.has(name)) continue;
+      seen.add(name);
+      out.push({
+        name,
+        title: typeof item.title === "string" ? item.title : "",
+        description: typeof item.description === "string" ? item.description : "",
+        size: typeof item.size === "number" && item.size >= 0 ? item.size : null,
+      });
+    }
+    return out;
+  }
+
+  async function loadFileCatalog() {
+    try {
+      const response = await fetch(FILE_BASE + "files.json?t=" + Date.now(), { cache: "no-store" });
+      if (!response.ok) throw new Error("bad");
+      const data = await response.json();
+      fileCatalog = normalizeCatalog(data && data.files);
+    } catch {
+      // Каталог не загрузился — работаем без списка файлов.
+    }
+    catalogLoaded = true;
+    return fileCatalog;
+  }
+
+  function fileUrl(name) {
+    return FILE_BASE + encodeURIComponent(name);
+  }
+
+  const FILE_HOSTS = new Set([location.host]);
+  for (const origin of [REMOTE_ORIGIN, PAGES_BASE]) {
+    try {
+      FILE_HOSTS.add(new URL(origin).host);
+    } catch {
+      // Адреса всегда корректные.
+    }
+  }
+
+  function catalogFileForUrl(rawUrl) {
+    let url;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!FILE_HOSTS.has(url.host)) return null;
+    const last = url.pathname.split("/").pop() || "";
+    let name;
+    try {
+      name = decodeURIComponent(last);
+    } catch {
+      return null;
+    }
+    return fileCatalog.find((file) => file.name === name) || null;
+  }
+
+  function fileExt(name) {
+    const index = name.lastIndexOf(".");
+    if (index <= 0) return "FILE";
+    let ext = name.slice(index + 1).toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!ext) return "FILE";
+    if (ext.length > 5) ext = ext.slice(0, 5);
+    return ext;
+  }
+
+  function formatBytes(size) {
+    if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return "";
+    if (size < 1024) return `${size} Б`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10240 ? 1 : 0).replace(".", ",")} КБ`;
+    return `${(size / (1024 * 1024)).toFixed(1).replace(".", ",")} МБ`;
+  }
+
+  function fileCardHtml(file, withDescription) {
+    const href = escapeHtml(fileUrl(file.name));
+    const name = escapeHtml(file.name);
+    const metaParts = [];
+    if (file.title) metaParts.push(escapeHtml(file.title));
+    metaParts.push(escapeHtml(fileExt(file.name)));
+    const size = formatBytes(file.size);
+    if (size) metaParts.push(escapeHtml(size));
+    const desc =
+      withDescription && file.description
+        ? '<span class="file-card-desc">' + escapeHtml(file.description) + "</span>"
+        : "";
+    return (
+      '<a class="file-card" href="' +
+      href +
+      '" target="_blank" rel="noopener noreferrer">' +
+      '<span class="file-card-icon" aria-hidden="true">' +
+      escapeHtml(fileExt(file.name)) +
+      "</span>" +
+      '<span class="file-card-info">' +
+      '<span class="file-card-name">' +
+      name +
+      "</span>" +
+      '<span class="file-card-meta">' +
+      metaParts.join(" · ") +
+      "</span>" +
+      desc +
+      "</span>" +
+      '<span class="file-card-arrow" aria-hidden="true">↓</span>' +
+      "</a>"
+    );
+  }
+
+  /* ---------- Отрисовка чата ---------- */
+
   // Безопасная разметка: экранируем весь текст, затем добавляем только свои теги.
+  function trimUrl(raw) {
+    let url = raw;
+    while (url) {
+      const last = url[url.length - 1];
+      if (".,;:!?".includes(last)) {
+        url = url.slice(0, -1);
+        continue;
+      }
+      if (last === ")" && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+        url = url.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    return url;
+  }
+
+  function linkHtml(rawUrl, labelHtml) {
+    const plainUrl = rawUrl.replace(/&amp;/g, "&");
+    const file = catalogFileForUrl(plainUrl);
+    if (file) return fileCardHtml(file, false);
+    return (
+      '<a class="msg-link" href="' +
+      rawUrl.replace(/"/g, "&quot;") +
+      '" target="_blank" rel="noopener noreferrer">' +
+      labelHtml +
+      "</a>"
+    );
+  }
+
+  function linkify(source) {
+    const links = [];
+    const stash = (html) => {
+      links.push(html);
+      return "\u0000l" + (links.length - 1) + "\u0000";
+    };
+    let out = source.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, (_match, label, url) =>
+      stash(linkHtml(url, label))
+    );
+    out = out.replace(/https?:\/\/[^\s<>"'\u0000]+/g, (match) => {
+      const url = trimUrl(match);
+      if (!url || url.length < 9) return match;
+      return stash(linkHtml(url, url)) + match.slice(url.length);
+    });
+    return out.replace(/\u0000l(\d+)\u0000/g, (_match, index) => links[Number(index)] || "");
+  }
+
   function renderMarkdown(text) {
     const blocks = [];
     let source = text.replace(/```([^\n`]*)\n?([\s\S]*?)(```|$)/g, (_match, _lang, code) => {
@@ -333,8 +528,14 @@
       return "\u0000" + (blocks.length - 1) + "\u0000";
     });
     source = escapeHtml(source);
-    source = source.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    const inline = [];
+    source = source.replace(/`([^`\n]+)`/g, (_match, code) => {
+      inline.push("<code>" + code + "</code>");
+      return "\u0000i" + (inline.length - 1) + "\u0000";
+    });
     source = source.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    source = linkify(source);
+    source = source.replace(/\u0000i(\d+)\u0000/g, (_match, index) => inline[Number(index)] || "");
     source = source.replace(/\u0000(\d+)\u0000/g, (_match, index) => blocks[Number(index)] || "");
     return source;
   }
@@ -809,6 +1010,55 @@
     });
   }
 
+  /* ---------- Панель файлов и загрузка ---------- */
+
+  function renderFilesList() {
+    filesListEl.replaceChildren();
+    if (!catalogLoaded) {
+      filesEmptyEl.textContent = "Загружаю список…";
+      filesEmptyEl.hidden = false;
+      return;
+    }
+    filesEmptyEl.textContent = "Файлов пока нет.";
+    filesEmptyEl.hidden = fileCatalog.length > 0;
+    if (fileCatalog.length) filesListEl.innerHTML = fileCatalog.map((file) => fileCardHtml(file, true)).join("");
+  }
+
+  function openFiles() {
+    if (!session) return;
+    showStatus(uploadStatus, "");
+    renderFilesList();
+    filesOverlay.hidden = false;
+    filesPanel.hidden = false;
+    loadFileCatalog().then(() => {
+      if (filesPanel.hidden) return;
+      renderFilesList();
+      if (session && !isSending && messages.length) renderAllMessages();
+    });
+  }
+
+  function closeFiles() {
+    filesOverlay.hidden = true;
+    filesPanel.hidden = true;
+  }
+
+  function isBlockedUploadName(name) {
+    const lower = name.toLowerCase();
+    return BLOCKED_UPLOAD_EXT.some((ext) => lower.endsWith(ext));
+  }
+
+  function fileToBase64(file) {
+    return file.arrayBuffer().then((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    });
+  }
+
   /* ---------- События входа ---------- */
 
   loginForm.addEventListener("submit", async (event) => {
@@ -919,9 +1169,14 @@
   openSettingsBtn.addEventListener("click", openSettings);
   settingsCloseBtn.addEventListener("click", closeSettings);
   settingsOverlay.addEventListener("click", closeSettings);
+  openFilesBtn.addEventListener("click", openFiles);
+  filesCloseBtn.addEventListener("click", closeFiles);
+  filesOverlay.addEventListener("click", closeFiles);
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !settingsPanel.hidden) closeSettings();
+    if (event.key !== "Escape") return;
+    if (!settingsPanel.hidden) closeSettings();
+    if (!filesPanel.hidden) closeFiles();
   });
 
   logoutBtn.addEventListener("click", async () => {
@@ -1058,6 +1313,73 @@
       showStatus(accountStatus, "Не удалось связаться с сервером. Попробуйте ещё раз.", "error");
     } finally {
       createAccountBtn.disabled = false;
+    }
+  });
+
+  uploadForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!session || uploadBtn.disabled) return;
+    showStatus(uploadStatus, "");
+    const file = uploadFileInput.files && uploadFileInput.files[0];
+    if (!file) {
+      showStatus(uploadStatus, "Выберите файл.", "error");
+      return;
+    }
+    const name = file.name;
+    if (!UPLOAD_NAME_RE.test(name) || name.includes("..") || name.endsWith(".")) {
+      showStatus(
+        uploadStatus,
+        "Имя файла: латиница, цифры, точка, дефис и подчёркивание. До 64 символов. Переименуйте файл.",
+        "error"
+      );
+      return;
+    }
+    if (isBlockedUploadName(name)) {
+      showStatus(uploadStatus, "Нельзя загружать файлы .html, .htm, .xhtml, .svg и .xml: они могут изменить вид сайта.", "error");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showStatus(uploadStatus, "Файл слишком большой. Максимум 1 МБ.", "error");
+      return;
+    }
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = "Загружаю…";
+    try {
+      const contentBase64 = file.size ? await fileToBase64(file) : "";
+      const response = await apiRequest("/api/files/upload", {
+        body: {
+          name,
+          title: uploadTitleInput.value.trim(),
+          description: uploadDescriptionInput.value.trim(),
+          contentBase64,
+        },
+      });
+      if (response.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe(response);
+      if (!response.ok) {
+        showStatus(uploadStatus, data.error || "Не удалось загрузить файл.", "error");
+        return;
+      }
+      if (Array.isArray(data.files)) {
+        fileCatalog = normalizeCatalog(data.files);
+        catalogLoaded = true;
+      }
+      renderFilesList();
+      uploadForm.reset();
+      showStatus(
+        uploadStatus,
+        `Файл «${name}» загружен и добавлен в список. Если ссылка ещё не открывается, подождите минуту.`,
+        "ok"
+      );
+      if (!isSending && messages.length) renderAllMessages();
+    } catch {
+      showStatus(uploadStatus, "Не удалось связаться с сервером. Попробуйте ещё раз.", "error");
+    } finally {
+      uploadBtn.disabled = false;
+      uploadBtn.textContent = "Загрузить";
     }
   });
 
