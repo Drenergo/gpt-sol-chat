@@ -8,6 +8,9 @@ const UPSTREAM_ACTOR = "local-image-extension";
 const UPSTREAM_ORIGINATOR = "codex_cli_rs";
 const INSTRUCTIONS =
   "Ты — полезный ассистент. Всегда отвечай на русском языке, если пользователь явно не попросил ответить на другом языке. Пиши понятно и по делу.";
+const DEFAULT_SITE_URL = "https://drenergo.github.io/gpt-sol-chat/";
+const DEFAULT_GITHUB_REPO = "Drenergo/gpt-sol-chat";
+const DEFAULT_GITHUB_BRANCH = "main";
 
 const ALLOWED_ORIGINS = new Set(["https://drenergo.github.io"]);
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -16,6 +19,20 @@ const MAX_BODY_BYTES = 256 * 1024;
 const MAX_MESSAGE_CHARS = 16000;
 const MAX_MESSAGES = 40;
 const MAX_TOTAL_CHARS = 180000;
+const MAX_UPLOAD_BYTES = 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 1600 * 1024;
+const FILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SITE_FILE_NAMES = new Set([
+  "index.html",
+  "404.html",
+  "app.js",
+  "styles.css",
+  "settings.css",
+  "files.css",
+  "files.json",
+  "favicon.svg",
+]);
+const BLOCKED_UPLOAD_EXT = [".html", ".htm", ".xhtml", ".svg", ".xml"];
 
 const encoder = new TextEncoder();
 let schemaPromise = null;
@@ -56,10 +73,10 @@ function methodNotAllowed(allow) {
   return json({ error: "Метод не поддерживается." }, 405, { Allow: allow });
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   try {
     const raw = await request.text();
-    if (raw.length > MAX_BODY_BYTES) return { error: "Слишком большой запрос.", status: 413 };
+    if (raw.length > maxBytes) return { error: "Слишком большой запрос.", status: 413 };
     return { data: JSON.parse(raw) };
   } catch {
     return { error: "Некорректный JSON в запросе.", status: 400 };
@@ -470,6 +487,257 @@ async function handleModels(request, env) {
   });
 }
 
+/* ---------- Файлы сайта и загрузка ---------- */
+
+function sanitizeText(value, limit) {
+  return String(value == null ? "" : value)
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, limit);
+}
+
+function sanitizeCatalog(list) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (!item || typeof item.name !== "string") continue;
+    const name = item.name.trim();
+    if (!FILE_NAME_RE.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      title: sanitizeText(item.title, 120),
+      description: sanitizeText(item.description, 300),
+      size:
+        typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0 ? Math.round(item.size) : null,
+    });
+  }
+  return out;
+}
+
+function formatFileSize(size) {
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return "";
+  if (size < 1024) return `${size} Б`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1).replace(".", ",")} КБ`;
+  return `${(size / (1024 * 1024)).toFixed(1).replace(".", ",")} МБ`;
+}
+
+function siteBaseUrl(request, env) {
+  const configured = String(env.SITE_URL || "").trim();
+  if (configured) return configured.replace(/\/+$/, "") + "/";
+  return DEFAULT_SITE_URL;
+}
+
+async function loadFileCatalog(request, env) {
+  const base = siteBaseUrl(request, env);
+  try {
+    const response = await fetch(base + "files.json?t=" + Date.now());
+    if (response.ok) {
+      const data = await response.json();
+      if (data && Array.isArray(data.files)) return sanitizeCatalog(data.files);
+    }
+  } catch {
+    // Пробуем запасной источник ниже.
+  }
+  try {
+    if (env.ASSETS) {
+      const response = await env.ASSETS.fetch(new URL("/files.json", request.url).toString());
+      if (response.ok) {
+        const data = await response.json();
+        if (data && Array.isArray(data.files)) return sanitizeCatalog(data.files);
+      }
+    }
+  } catch {
+    // Список файлов недоступен — бот ответит без него.
+  }
+  return [];
+}
+
+async function buildInstructions(request, env) {
+  const files = await loadFileCatalog(request, env);
+  if (!files.length) return INSTRUCTIONS;
+  const base = siteBaseUrl(request, env);
+  const lines = files.map((file) => {
+    const size = formatFileSize(file.size);
+    const about = [file.title, file.description].filter(Boolean).join(". ");
+    return `- ${file.name}${size ? ` (${size})` : ""}: ${base}${encodeURIComponent(file.name)}${
+      about ? ` — ${about}` : ""
+    }`;
+  });
+  return (
+    INSTRUCTIONS +
+    "\n\nНа сайте есть файлы, открытые всем по прямой ссылке:\n" +
+    lines.join("\n") +
+    "\n\nПравила для файлов: если пользователь просит файл, дай ссылку на него из этого списка готовым адресом. Не придумывай адреса файлов, которых нет в списке. Если нужного файла нет, скажи это и перечисли доступные файлы."
+  );
+}
+
+function decodedBase64Size(value) {
+  if (!value) return 0;
+  let padding = 0;
+  if (value.endsWith("==")) padding = 2;
+  else if (value.endsWith("=")) padding = 1;
+  return Math.floor((value.length * 3) / 4) - padding;
+}
+
+function githubContentsRequest(env, method, repo, filePath, { body, ref } = {}) {
+  const token = String(env.GITHUB_TOKEN || "").trim();
+  const suffix = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+  return fetch(`https://api.github.com/repos/${repo}/contents/${filePath}${suffix}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "gpt-sol-chat-worker",
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+function decodeGithubText(content) {
+  const clean = String(content || "").replace(/\s+/g, "");
+  return new TextDecoder().decode(base64ToBytes(clean));
+}
+
+async function handleUploadFile(request, env) {
+  const auth = await authenticate(request, env);
+  if (!auth) return json({ error: "Требуется вход." }, 401);
+  if (auth.role !== "owner") return json({ error: "Загружать файлы может только владелец." }, 403);
+
+  const parsed = await readJson(request, MAX_UPLOAD_BODY_BYTES);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status);
+  const data = parsed.data && typeof parsed.data === "object" ? parsed.data : {};
+
+  const name = typeof data.name === "string" ? data.name.trim() : "";
+  if (!FILE_NAME_RE.test(name) || name.includes("..") || name.endsWith(".")) {
+    return json(
+      { error: "Имя файла: латиница, цифры, точка, дефис и подчёркивание. До 64 символов, без папок." },
+      400
+    );
+  }
+  const lowerName = name.toLowerCase();
+  if (SITE_FILE_NAMES.has(lowerName)) {
+    return json({ error: "Это имя занято файлом сайта. Выберите другое." }, 400);
+  }
+  if (BLOCKED_UPLOAD_EXT.some((ext) => lowerName.endsWith(ext))) {
+    return json(
+      { error: "Нельзя загружать файлы .html, .htm, .xhtml, .svg и .xml: они могут изменить вид сайта." },
+      400
+    );
+  }
+
+  const contentBase64 = typeof data.contentBase64 === "string" ? data.contentBase64.replace(/\s+/g, "") : "";
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(contentBase64) || contentBase64.length % 4 !== 0) {
+    return json({ error: "Некорректное содержимое файла." }, 400);
+  }
+  const size = decodedBase64Size(contentBase64);
+  if (size > MAX_UPLOAD_BYTES) return json({ error: "Файл слишком большой. Максимум 1 МБ." }, 413);
+
+  const token = String(env.GITHUB_TOKEN || "").trim();
+  if (!token) {
+    return json(
+      {
+        error:
+          "Загрузка файлов ещё не настроена. Добавьте секрет GITHUB_TOKEN в настройках Worker (право Contents: Read and write).",
+      },
+      503
+    );
+  }
+  const repo = String(env.GITHUB_REPO || "").trim() || DEFAULT_GITHUB_REPO;
+  const branch = String(env.GITHUB_BRANCH || "").trim() || DEFAULT_GITHUB_BRANCH;
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    return json({ error: "Неверно указан репозиторий GITHUB_REPO." }, 500);
+  }
+
+  const title = sanitizeText(data.title, 120);
+  const description = sanitizeText(data.description, 300);
+
+  try {
+    const catalogResponse = await githubContentsRequest(env, "GET", repo, "docs/files.json", { ref: branch });
+    let catalogSha = null;
+    let files = [];
+    if (catalogResponse.ok) {
+      const payload = await catalogResponse.json();
+      catalogSha = payload.sha || null;
+      try {
+        const catalogData = JSON.parse(decodeGithubText(payload.content));
+        files = sanitizeCatalog(catalogData && catalogData.files);
+      } catch {
+        files = [];
+      }
+    } else if (catalogResponse.status !== 404) {
+      throw new Error(`github_${catalogResponse.status}`);
+    }
+
+    const existingResponse = await githubContentsRequest(env, "GET", repo, `docs/${name}`, { ref: branch });
+    let existingSha = null;
+    if (existingResponse.ok) {
+      const existing = await existingResponse.json();
+      existingSha = existing.sha || null;
+    } else if (existingResponse.status !== 404) {
+      throw new Error(`github_${existingResponse.status}`);
+    }
+
+    const putFile = await githubContentsRequest(env, "PUT", repo, `docs/${name}`, {
+      body: {
+        message: `Add ${name} to site files`,
+        content: contentBase64,
+        branch,
+        ...(existingSha ? { sha: existingSha } : {}),
+      },
+    });
+    if (!putFile.ok) throw new Error(`github_${putFile.status}`);
+
+    const previous = files.find((item) => item.name === name);
+    const entry = {
+      name,
+      title: title || (previous && previous.title) || "",
+      description: description || (previous && previous.description) || "",
+      size,
+    };
+    files = [...files.filter((item) => item.name !== name), entry].sort((a, b) => a.name.localeCompare(b.name));
+
+    const catalogText =
+      JSON.stringify(
+        {
+          files: files.map((item) => ({
+            name: item.name,
+            title: item.title,
+            description: item.description,
+            size: item.size,
+          })),
+        },
+        null,
+        2
+      ) + "\n";
+    const catalogBase64 = bytesToBase64(encoder.encode(catalogText));
+    const putCatalog = await githubContentsRequest(env, "PUT", repo, "docs/files.json", {
+      body: {
+        message: `Update file list for ${name}`,
+        content: catalogBase64,
+        branch,
+        ...(catalogSha ? { sha: catalogSha } : {}),
+      },
+    });
+    if (!putCatalog.ok) throw new Error(`github_${putCatalog.status}`);
+
+    return json({ ok: true, file: entry, files, baseUrl: siteBaseUrl(request, env) }, 201);
+  } catch (error) {
+    console.error("Ошибка загрузки файла в GitHub:", error?.message || error);
+    const status = String(error?.message || "");
+    if (status === "github_401" || status === "github_403") {
+      return json(
+        { error: "GitHub отклонил доступ. Проверьте, что у токена GITHUB_TOKEN есть право Contents: Read and write." },
+        502
+      );
+    }
+    return json({ error: "Не удалось сохранить файл в GitHub. Попробуйте ещё раз." }, 502);
+  }
+}
+
 /* ---------- Чат и поток ---------- */
 
 function normalizeMessages(value) {
@@ -634,11 +902,12 @@ async function handleChat(request, env) {
   if (config.error) return json({ error: config.error }, 400);
 
   const messages = normalized.messages;
+  const instructions = await buildInstructions(request, env);
   let upstreamBody;
   if (config.format === "chat") {
     upstreamBody = {
       model: config.model,
-      messages: [{ role: "system", content: INSTRUCTIONS }, ...messages],
+      messages: [{ role: "system", content: instructions }, ...messages],
       stream: true,
     };
   } else {
@@ -654,7 +923,7 @@ async function handleChat(request, env) {
         ],
       })),
       stream: true,
-      instructions: INSTRUCTIONS,
+      instructions,
     };
   }
 
@@ -709,6 +978,9 @@ async function routeApi(request, env, url) {
   if (path === "/api/accounts") return method === "POST" ? handleCreateAccount(request, env) : methodNotAllowed("POST");
   if (path === "/api/models") return method === "POST" ? handleModels(request, env) : methodNotAllowed("POST");
   if (path === "/api/chat") return method === "POST" ? handleChat(request, env) : methodNotAllowed("POST");
+  if (path === "/api/files/upload") {
+    return method === "POST" ? handleUploadFile(request, env) : methodNotAllowed("POST");
+  }
   return json({ error: "Не найдено." }, 404);
 }
 
