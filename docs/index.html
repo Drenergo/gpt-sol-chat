@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f5f6f4" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b100f" media="(prefers-color-scheme: dark)">
+  <meta name="description" content="Простой чат на русском с моделью GPT‑6.1 Sol. Задайте вопрос и получите ответ по мере генерации.">
+  <title>GPT‑6.1 Sol — чат</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2.5c.55 4.6 2.9 7.1 7.5 7.7-4.6.6-6.95 3.1-7.5 7.7-.55-4.6-2.9-7.1-7.5-7.7 4.6-.6 6.95-3.1 7.5-7.7Z" fill="currentColor"/>
+            <circle cx="18.2" cy="18.2" r="2.1" fill="currentColor" opacity=".65"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>GPT‑6.1 Sol</h1>
+          <p class="status"><span class="status-dot" aria-hidden="true"></span>на связи</p>
+        </div>
+      </div>
+      <button id="new-chat" class="new-chat" type="button" aria-label="Начать новый чат">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span>Новый чат</span>
+      </button>
+    </header>
+
+    <main id="chat" class="chat" aria-label="История сообщений">
+      <div class="chat-inner">
+        <section id="welcome" class="welcome" aria-labelledby="welcome-title">
+          <div class="hero-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 2.5c.55 4.6 2.9 7.1 7.5 7.7-4.6.6-6.95 3.1-7.5 7.7-.55-4.6-2.9-7.1-7.5-7.7 4.6-.6 6.95-3.1 7.5-7.7Z" fill="currentColor"/>
+              <circle cx="18.2" cy="18.2" r="2.1" fill="currentColor" opacity=".65"/>
+            </svg>
+          </div>
+          <h2 id="welcome-title">Чем помочь?</h2>
+          <p class="welcome-text">Задайте вопрос — ответ будет появляться по мере генерации.</p>
+
+          <div id="suggestions" class="suggestions">
+            <button class="suggestion" type="button" data-prompt="Объясни простыми словами, как работает нейросеть.">
+              <span>Объясни простыми словами, как работает нейросеть</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="suggestion" type="button" data-prompt="Составь план тренировок на неделю дома без оборудования.">
+              <span>Составь план тренировок на неделю дома</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="suggestion" type="button" data-prompt="Придумай пять идей для ужина из курицы и овощей. Напиши коротко и по шагам.">
+              <span>Придумай идеи для ужина из курицы и овощей</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="suggestion" type="button" data-prompt="Помоги выбрать подарок другу на день рождения. Бюджет — 5000 рублей. Задай мне пару уточняющих вопросов.">
+              <span>Помоги выбрать подарок другу до 5000 рублей</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+        </section>
+
+        <div id="messages" class="messages"></div>
+      </div>
+    </main>
+
+    <footer class="composer-wrap">
+      <form id="composer" class="composer" autocomplete="off">
+        <label class="sr-only" for="input">Ваш вопрос</label>
+        <textarea id="input" name="message" rows="1" placeholder="Спросите что-нибудь…" enterkeyhint="send" autocapitalize="sentences" spellcheck="true"></textarea>
+        <button id="send" class="send" type="submit" aria-label="Отправить сообщение" title="Отправить сообщение" disabled>
+          <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/>
+          </svg>
+        </button>
+      </form>
+      <p class="hint">GPT‑6.1 Sol может ошибаться. Проверяйте важные факты.</p>
+    </footer>
+  </div>
+
+  <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
+  <script src="app.js" defer></script>
+</body>
+</html>

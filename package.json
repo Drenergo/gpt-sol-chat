@@ -1,0 +1,13 @@
+{
+  "name": "gpt-sol-chat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Простой чат с моделью gpt-6.1-sol: Node-сервер с потоковым прокси",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
