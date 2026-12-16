@@ -5,13 +5,45 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#f5f6f4" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0b100f" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="Простой чат на русском с моделью GPT‑6.1 Sol. Задайте вопрос и получите ответ по мере генерации.">
+  <meta name="description" content="Чат на русском с выбранной моделью. Свой ключ API, свой эндпоинт и выбор модели из списка.">
   <title>GPT‑6.1 Sol — чат</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="settings.css">
 </head>
 <body>
-  <div class="app">
+  <!-- Экран входа -->
+  <main id="auth-screen" class="auth-screen" hidden>
+    <form id="login-form" class="auth-card" novalidate>
+      <div class="hero-logo auth-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 2.5c.55 4.6 2.9 7.1 7.5 7.7-4.6.6-6.95 3.1-7.5 7.7-.55-4.6-2.9-7.1-7.5-7.7 4.6-.6 6.95-3.1 7.5-7.7Z" fill="currentColor"/>
+          <circle cx="18.2" cy="18.2" r="2.1" fill="currentColor" opacity=".65"/>
+        </svg>
+      </div>
+      <h1>Вход в чат</h1>
+      <p class="auth-sub">Введите логин и пароль своей учётной записи.</p>
+
+      <div class="field">
+        <label for="login-input">Логин</label>
+        <input id="login-input" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="32" required>
+      </div>
+      <div class="field">
+        <label for="login-password">Пароль</label>
+        <div class="password-wrap">
+          <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+          <button class="eye" type="button" data-toggle-password="login-password" aria-label="Показать пароль">Показать</button>
+        </div>
+      </div>
+
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <button id="login-submit" class="primary-btn auth-submit" type="submit">Войти</button>
+      <p class="auth-note">Нет аккаунта? Владелец может создать его в настройках сайта.</p>
+    </form>
+  </main>
+
+  <!-- Приложение -->
+  <div id="app" class="app" hidden>
     <header class="topbar">
       <div class="brand">
         <div class="logo" aria-hidden="true">
@@ -21,16 +53,24 @@
           </svg>
         </div>
         <div class="brand-text">
-          <h1>GPT‑6.1 Sol</h1>
+          <h1 id="brand-title">GPT‑6.1 Sol</h1>
           <p class="status"><span class="status-dot" aria-hidden="true"></span>на связи</p>
         </div>
       </div>
-      <button id="new-chat" class="new-chat" type="button" aria-label="Начать новый чат">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        </svg>
-        <span>Новый чат</span>
-      </button>
+      <div class="topbar-actions">
+        <button id="open-settings" class="icon-btn" type="button" aria-label="Открыть настройки" title="Настройки">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M19.4 13.5c.05-.5.08-1 .08-1.5s-.03-1-.08-1.5l1.9-1.48-1.9-3.3-2.25.9a7.6 7.6 0 0 0-2.6-1.5L14.2 2.7h-4.4l-.35 2.42a7.6 7.6 0 0 0-2.6 1.5l-2.25-.9-1.9 3.3L4.6 10.5c-.05.5-.08 1-.08 1.5s.03 1 .08 1.5l-1.9 1.48 1.9 3.3 2.25-.9a7.6 7.6 0 0 0 2.6 1.5l.35 2.42h4.4l.35-2.42a7.6 7.6 0 0 0 2.6-1.5l2.25.9 1.9-3.3-1.9-1.48Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button id="new-chat" class="new-chat" type="button" aria-label="Начать новый чат">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span>Новый чат</span>
+        </button>
+      </div>
     </header>
 
     <main id="chat" class="chat" aria-label="История сообщений">
@@ -82,8 +122,112 @@
           </svg>
         </button>
       </form>
-      <p class="hint">GPT‑6.1 Sol может ошибаться. Проверяйте важные факты.</p>
+      <p class="hint">Модель может ошибаться. Проверяйте важные факты.</p>
     </footer>
+
+    <!-- Настройки -->
+    <div id="settings-overlay" class="settings-overlay" hidden></div>
+    <aside id="settings-panel" class="settings-panel" aria-label="Настройки" hidden>
+      <div class="settings-head">
+        <div>
+          <p class="eyebrow">Настройки</p>
+          <h2>Модель и аккаунт</h2>
+        </div>
+        <button id="settings-close" class="icon-btn" type="button" aria-label="Закрыть настройки">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
+      <div class="account-strip">
+        <div class="account-avatar" id="user-avatar" aria-hidden="true">A</div>
+        <div class="account-info">
+          <div class="account-login" id="user-login"></div>
+          <div class="account-role" id="user-role"></div>
+        </div>
+        <button id="logout-btn" class="ghost-btn" type="button">Выйти</button>
+      </div>
+
+      <section class="settings-section">
+        <h3>Подключение к модели</h3>
+        <p class="section-note">Ключ и адрес хранятся только в этом браузере. Сервер использует их для запроса и не сохраняет.</p>
+        <form id="api-form" novalidate>
+          <div class="field">
+            <label for="endpoint-input">Адрес API (эндпоинт)</label>
+            <input id="endpoint-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.xingchiapi.com/v1/responses">
+            <p class="field-hint">Полный адрес …/responses или …/chat/completions. Базовый адрес …/v1 тоже подойдёт.</p>
+          </div>
+          <div class="field">
+            <label for="api-key-input">Ключ API</label>
+            <div class="password-wrap">
+              <input id="api-key-input" type="password" autocomplete="off" spellcheck="false" maxlength="512" placeholder="Оставьте пустым для общего ключа сайта">
+              <button class="eye" type="button" data-toggle-password="api-key-input" aria-label="Показать ключ">Показать</button>
+            </div>
+            <p class="field-hint">Для своего адреса API или своей модели нужен свой ключ.</p>
+          </div>
+          <div class="field">
+            <label for="model-input">ID модели</label>
+            <div class="input-row">
+              <input id="model-input" type="text" list="model-options" autocomplete="off" spellcheck="false" maxlength="160" placeholder="gpt-6.1-sol">
+              <button id="scan-models-btn" class="secondary-btn" type="button">Найти</button>
+            </div>
+            <datalist id="model-options"></datalist>
+            <div id="models-status" class="models-status" role="status" aria-live="polite"></div>
+            <select id="model-select" class="model-select" aria-label="Найденные модели" hidden></select>
+          </div>
+          <div class="form-actions">
+            <button id="save-settings-btn" class="primary-btn" type="submit">Сохранить</button>
+            <button id="reset-settings-btn" class="ghost-btn" type="button">Сбросить</button>
+          </div>
+          <p id="settings-status" class="form-status" role="status" hidden></p>
+        </form>
+      </section>
+
+      <section class="settings-section">
+        <h3>Сменить пароль</h3>
+        <form id="password-form" novalidate>
+          <div class="field">
+            <label for="current-password">Текущий пароль</label>
+            <div class="password-wrap">
+              <input id="current-password" type="password" autocomplete="current-password" maxlength="128">
+              <button class="eye" type="button" data-toggle-password="current-password" aria-label="Показать пароль">Показать</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="new-password">Новый пароль</label>
+            <div class="password-wrap">
+              <input id="new-password" type="password" autocomplete="new-password" maxlength="128" placeholder="От 8 символов">
+              <button class="eye" type="button" data-toggle-password="new-password" aria-label="Показать пароль">Показать</button>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button id="change-password-btn" class="primary-btn" type="submit">Сменить пароль</button>
+          </div>
+          <p id="password-status" class="form-status" role="status" hidden></p>
+        </form>
+      </section>
+
+      <section id="accounts-section" class="settings-section" hidden>
+        <h3>Новые учётные записи</h3>
+        <p class="section-note">Доступно владельцу. Задайте логин и пароль — новый пользователь сможет войти с ними.</p>
+        <form id="account-form" novalidate>
+          <div class="field">
+            <label for="new-account-login">Логин</label>
+            <input id="new-account-login" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="32" placeholder="Например, anna">
+          </div>
+          <div class="field">
+            <label for="new-account-password">Пароль</label>
+            <div class="password-wrap">
+              <input id="new-account-password" type="password" autocomplete="new-password" maxlength="128" placeholder="От 8 символов">
+              <button class="eye" type="button" data-toggle-password="new-account-password" aria-label="Показать пароль">Показать</button>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button id="create-account-btn" class="primary-btn" type="submit">Создать аккаунт</button>
+          </div>
+          <p id="account-status" class="form-status" role="status" hidden></p>
+        </form>
+      </section>
+    </aside>
   </div>
 
   <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
