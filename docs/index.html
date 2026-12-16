@@ -10,6 +10,7 @@
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="files.css">
 </head>
 <body>
   <!-- Экран входа -->
@@ -58,6 +59,11 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <button id="open-files" class="icon-btn" type="button" aria-label="Файлы сайта" title="Файлы">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h3.2l1.8 2h6A2.5 2.5 0 0 1 20 9.5v7A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5v-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+        </button>
         <button id="open-settings" class="icon-btn" type="button" aria-label="Открыть настройки" title="Настройки">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z" fill="none" stroke="currentColor" stroke-width="1.8"/>
@@ -225,6 +231,46 @@
             <button id="create-account-btn" class="primary-btn" type="submit">Создать аккаунт</button>
           </div>
           <p id="account-status" class="form-status" role="status" hidden></p>
+        </form>
+      </section>
+    </aside>
+
+    <!-- Файлы сайта -->
+    <div id="files-overlay" class="settings-overlay" hidden></div>
+    <aside id="files-panel" class="settings-panel" aria-label="Файлы сайта" hidden>
+      <div class="settings-head">
+        <div>
+          <p class="eyebrow">Файлы</p>
+          <h2>Файлы сайта</h2>
+        </div>
+        <button id="files-close" class="icon-btn" type="button" aria-label="Закрыть файлы">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <p class="section-note">Эти файлы открыты всем по ссылке. Бот в чате тоже даёт на них ссылки.</p>
+      <div id="files-list" class="files-list"></div>
+      <p id="files-empty" class="files-empty" hidden>Файлов пока нет.</p>
+
+      <section id="upload-section" class="settings-section" hidden>
+        <h3>Загрузить файл</h3>
+        <p class="section-note">Доступно владельцу. Файл попадёт в папку docs и станет доступен по ссылке. Максимум 1 МБ. Не загружайте личные файлы: их увидят все.</p>
+        <form id="upload-form" novalidate>
+          <div class="field">
+            <label for="upload-file">Файл</label>
+            <input id="upload-file" type="file" required>
+          </div>
+          <div class="field">
+            <label for="upload-title">Название (необязательно)</label>
+            <input id="upload-title" type="text" maxlength="120" placeholder="Например, Список книг">
+          </div>
+          <div class="field">
+            <label for="upload-description">Описание (необязательно)</label>
+            <input id="upload-description" type="text" maxlength="300" placeholder="Коротко, о чём файл">
+          </div>
+          <div class="form-actions">
+            <button id="upload-btn" class="primary-btn" type="submit">Загрузить</button>
+          </div>
+          <p id="upload-status" class="form-status" role="status" hidden></p>
         </form>
       </section>
     </aside>
