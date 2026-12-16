@@ -9,5 +9,6 @@
     }
   ],
   "assetsDirectory": "docs",
+  "not_found_handling": "404-page",
   "spa": false
 }
