@@ -27,6 +27,20 @@ const MAX_BODY_BYTES = 256 * 1024;
 const MAX_MESSAGE_CHARS = 16000;
 const MAX_MESSAGES = 40;
 const MAX_TOTAL_CHARS = 180000;
+const MAX_UPLOAD_BYTES = 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 1600 * 1024;
+const FILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SITE_FILE_NAMES = new Set([
+  "index.html",
+  "404.html",
+  "app.js",
+  "styles.css",
+  "settings.css",
+  "files.css",
+  "files.json",
+  "favicon.svg",
+]);
+const BLOCKED_UPLOAD_EXT = [".html", ".htm", ".xhtml", ".svg", ".xml"];
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -35,8 +49,18 @@ const MIME = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".pdf": "application/pdf",
+  ".zip": "application/zip",
+  ".mp3": "audio/mpeg",
+  ".mp4": "video/mp4",
   ".webmanifest": "application/manifest+json",
 };
 const SECURITY_HEADERS = {
@@ -82,6 +106,22 @@ function methodNotAllowed(res, allow) {
 }
 
 function notFound(res) {
+  const page = path.join(PUBLIC_DIR, "404.html");
+  try {
+    const stats = statSync(page);
+    if (stats.isFile()) {
+      res.writeHead(404, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": stats.size,
+        "Cache-Control": "no-store",
+        ...SECURITY_HEADERS,
+      });
+      createReadStream(page).on("error", () => res.destroy()).pipe(res);
+      return;
+    }
+  } catch {
+    // Страницы 404 нет — отдаём простой текст.
+  }
   res.writeHead(404, {
     "Content-Type": "text/plain; charset=utf-8",
     "Cache-Control": "no-store",
@@ -122,7 +162,7 @@ function serveStatic(req, res, pathname) {
   createReadStream(filePath).on("error", () => res.destroy()).pipe(res);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -130,7 +170,7 @@ function readJsonBody(req) {
     req.on("data", (chunk) => {
       if (tooLarge) return;
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         tooLarge = true;
         chunks.length = 0;
         return;
@@ -494,7 +534,7 @@ async function handleModels(req, res) {
   try {
     payload = await upstream.json();
   } catch {
-    return sendJson(res, 502, { error: "Сервис вернул список моделей в неизвестном формате. Введите ID модели вручную." });
+    return sendJson(res, 502, { error: "Сервис вернул список модели в неизвестном формате. Введите ID модели вручную." });
   }
   return sendJson(res, 200, {
     models: extractModelIds(payload),
@@ -502,6 +542,149 @@ async function handleModels(req, res) {
     format: config.format,
     usingServerKey: config.usingServerKey,
   });
+}
+
+/* ---------- Файлы сайта и загрузка ---------- */
+
+function sanitizeText(value, limit) {
+  return String(value == null ? "" : value)
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, limit);
+}
+
+function sanitizeCatalog(list) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (!item || typeof item.name !== "string") continue;
+    const name = item.name.trim();
+    if (!FILE_NAME_RE.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      title: sanitizeText(item.title, 120),
+      description: sanitizeText(item.description, 300),
+      size:
+        typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0 ? Math.round(item.size) : null,
+    });
+  }
+  return out;
+}
+
+function formatFileSize(size) {
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return "";
+  if (size < 1024) return `${size} Б`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1).replace(".", ",")} КБ`;
+  return `${(size / (1024 * 1024)).toFixed(1).replace(".", ",")} МБ`;
+}
+
+function siteBaseUrl(req) {
+  const configured = String(process.env.SITE_URL || "").trim();
+  if (configured) return configured.replace(/\/+$/, "") + "/";
+  const host = String(req.headers.host || "").trim() || `localhost:${PORT}`;
+  return `http://${host}/`;
+}
+
+function loadFileCatalog() {
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(PUBLIC_DIR, "files.json"), "utf8"));
+    return sanitizeCatalog(parsed && parsed.files);
+  } catch {
+    return [];
+  }
+}
+
+function buildInstructions(req) {
+  const files = loadFileCatalog();
+  if (!files.length) return INSTRUCTIONS;
+  const base = siteBaseUrl(req);
+  const lines = files.map((file) => {
+    const size = formatFileSize(file.size);
+    const about = [file.title, file.description].filter(Boolean).join(". ");
+    return `- ${file.name}${size ? ` (${size})` : ""}: ${base}${encodeURIComponent(file.name)}${
+      about ? ` — ${about}` : ""
+    }`;
+  });
+  return (
+    INSTRUCTIONS +
+    "\n\nНа сайте есть файлы, открытые всем по прямой ссылке:\n" +
+    lines.join("\n") +
+    "\n\nПравила для файлов: если пользователь просит файл, дай ссылку на него из этого списка готовым адресом. Не придумывай адреса файлов, которых нет в списке. Если нужного файла нет, скажи это и перечисли доступные файлы."
+  );
+}
+
+function decodedBase64Size(value) {
+  if (!value) return 0;
+  let padding = 0;
+  if (value.endsWith("==")) padding = 2;
+  else if (value.endsWith("=")) padding = 1;
+  return Math.floor((value.length * 3) / 4) - padding;
+}
+
+async function handleUploadFile(req, res) {
+  const { auth } = getAuth(req);
+  if (!auth) return sendJson(res, 401, { error: "Требуется вход." });
+  if (auth.role !== "owner") return sendJson(res, 403, { error: "Загружать файлы может только владелец." });
+
+  let data;
+  try {
+    data = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
+  } catch (error) {
+    if (error?.code === "TOO_LARGE") return sendJson(res, 413, { error: "Слишком большой запрос." });
+    return sendJson(res, 400, { error: "Некорректный JSON в запросе." });
+  }
+  data = data && typeof data === "object" ? data : {};
+
+  const name = typeof data.name === "string" ? data.name.trim() : "";
+  if (!FILE_NAME_RE.test(name) || name.includes("..") || name.endsWith(".")) {
+    return sendJson(res, 400, {
+      error: "Имя файла: латиница, цифры, точка, дефис и подчёркивание. До 64 символов, без папок.",
+    });
+  }
+  const lowerName = name.toLowerCase();
+  if (SITE_FILE_NAMES.has(lowerName)) {
+    return sendJson(res, 400, { error: "Это имя занято файлом сайта. Выберите другое." });
+  }
+  if (BLOCKED_UPLOAD_EXT.some((ext) => lowerName.endsWith(ext))) {
+    return sendJson(res, 400, {
+      error: "Нельзя загружать файлы .html, .htm, .xhtml, .svg и .xml: они могут изменить вид сайта.",
+    });
+  }
+
+  const contentBase64 = typeof data.contentBase64 === "string" ? data.contentBase64.replace(/\s+/g, "") : "";
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(contentBase64) || contentBase64.length % 4 !== 0) {
+    return sendJson(res, 400, { error: "Некорректное содержимое файла." });
+  }
+  const size = decodedBase64Size(contentBase64);
+  if (size > MAX_UPLOAD_BYTES) return sendJson(res, 413, { error: "Файл слишком большой. Максимум 1 МБ." });
+
+  const title = sanitizeText(data.title, 120);
+  const description = sanitizeText(data.description, 300);
+  const buffer = size ? Buffer.from(contentBase64, "base64") : Buffer.alloc(0);
+  if (buffer.length > MAX_UPLOAD_BYTES) return sendJson(res, 413, { error: "Файл слишком большой. Максимум 1 МБ." });
+
+  const previous = loadFileCatalog().find((item) => item.name === name);
+  const entry = {
+    name,
+    title: title || (previous && previous.title) || "",
+    description: description || (previous && previous.description) || "",
+    size: buffer.length,
+  };
+  const files = [...loadFileCatalog().filter((item) => item.name !== name), entry].sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+
+  try {
+    writeFileSync(path.join(PUBLIC_DIR, name), buffer);
+    writeFileSync(path.join(PUBLIC_DIR, "files.json"), JSON.stringify({ files }, null, 2) + "\n");
+  } catch (error) {
+    console.error("Ошибка сохранения файла:", error?.message || error);
+    return sendJson(res, 500, { error: "Не удалось сохранить файл." });
+  }
+
+  return sendJson(res, 201, { ok: true, file: entry, files, baseUrl: siteBaseUrl(req) });
 }
 
 /* ---------- Чат и поток ---------- */
@@ -670,11 +853,12 @@ async function handleChat(req, res) {
   if (config.error) return sendJson(res, 400, { error: config.error });
 
   const messages = normalized.messages;
+  const instructions = buildInstructions(req);
   let upstreamBody;
   if (config.format === "chat") {
     upstreamBody = {
       model: config.model,
-      messages: [{ role: "system", content: INSTRUCTIONS }, ...messages],
+      messages: [{ role: "system", content: instructions }, ...messages],
       stream: true,
     };
   } else {
@@ -690,7 +874,7 @@ async function handleChat(req, res) {
         ],
       })),
       stream: true,
-      instructions: INSTRUCTIONS,
+      instructions,
     };
   }
 
@@ -763,6 +947,9 @@ async function handleApi(req, res, url) {
   if (pathName === "/api/accounts") return method === "POST" ? handleCreateAccount(req, res) : methodNotAllowed(res, "POST");
   if (pathName === "/api/models") return method === "POST" ? handleModels(req, res) : methodNotAllowed(res, "POST");
   if (pathName === "/api/chat") return method === "POST" ? handleChat(req, res) : methodNotAllowed(res, "POST");
+  if (pathName === "/api/files/upload") {
+    return method === "POST" ? handleUploadFile(req, res) : methodNotAllowed(res, "POST");
+  }
   return sendJson(res, 404, { error: "Не найдено." });
 }
 
