@@ -709,7 +709,6 @@ async function routeApi(request, env, url) {
   if (path === "/api/accounts") return method === "POST" ? handleCreateAccount(request, env) : methodNotAllowed("POST");
   if (path === "/api/models") return method === "POST" ? handleModels(request, env) : methodNotAllowed("POST");
   if (path === "/api/chat") return method === "POST" ? handleChat(request, env) : methodNotAllowed("POST");
-  if (path === "/api/chat") return method === "POST" ? handleChat(request, env) : methodNotAllowed("POST");
   return json({ error: "Не найдено." }, 404);
 }
 
