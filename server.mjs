@@ -1,22 +1,27 @@
 import http from "node:http";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHash, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 loadEnvFiles();
 
 const PUBLIC_DIR = path.join(ROOT, "docs");
+const DATA_DIR = path.join(ROOT, ".data");
+const DB_FILE = path.join(DATA_DIR, "db.json");
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || "0.0.0.0";
 
-const API_URL = "https://api.xingchiapi.com/v1/responses";
-const MODEL = "gpt-6.1-sol";
+const DEFAULT_ENDPOINT = "https://api.xingchiapi.com/v1/responses";
+const DEFAULT_MODEL = "gpt-6.1-sol";
 const UPSTREAM_USER_AGENT = "codex_cli_rs/0.178.0";
 const UPSTREAM_ACTOR = "local-image-extension";
 const INSTRUCTIONS =
   "Ты — полезный ассистент. Всегда отвечай на русском языке, если пользователь явно не попросил ответить на другом языке. Пиши понятно и по делу.";
 
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const PBKDF2_ITERATIONS = 100000;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_MESSAGE_CHARS = 16000;
 const MAX_MESSAGES = 40;
@@ -57,6 +62,8 @@ function loadEnvFiles() {
   }
 }
 
+/* ---------- HTTP-помощники ---------- */
+
 function sendJson(res, status, payload, headers = {}) {
   const body = Buffer.from(JSON.stringify(payload), "utf8");
   res.writeHead(status, {
@@ -67,6 +74,10 @@ function sendJson(res, status, payload, headers = {}) {
     ...headers,
   });
   res.end(body);
+}
+
+function methodNotAllowed(res, allow) {
+  return sendJson(res, 405, { error: "Метод не поддерживается." }, { Allow: allow });
 }
 
 function notFound(res) {
@@ -82,19 +93,15 @@ function serveStatic(req, res, pathname) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     return sendJson(res, 405, { error: "Метод не поддерживается." }, { Allow: "GET, HEAD" });
   }
-
   let decoded;
   try {
     decoded = decodeURIComponent(pathname);
   } catch {
     return notFound(res);
   }
-
   const relative = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
   const filePath = path.resolve(PUBLIC_DIR, relative);
-  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) {
-    return notFound(res);
-  }
+  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + path.sep)) return notFound(res);
 
   let stats;
   try {
@@ -119,7 +126,6 @@ function readJsonBody(req) {
     const chunks = [];
     let size = 0;
     let tooLarge = false;
-
     req.on("data", (chunk) => {
       if (tooLarge) return;
       size += chunk.length;
@@ -142,13 +148,343 @@ function readJsonBody(req) {
   });
 }
 
+/* ---------- Пароли, токены, локальная база ---------- */
+
+function hashPassword(password) {
+  const salt = randomBytes(16);
+  const hash = pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, 32, "sha256");
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${salt.toString("base64")}$${hash.toString("base64")}`;
+}
+
+function verifyPassword(password, stored) {
+  const parts = String(stored || "").split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isInteger(iterations) || iterations < 1000 || iterations > 1000000) return false;
+  try {
+    const derived = pbkdf2Sync(password, Buffer.from(parts[2], "base64"), iterations, 32, "sha256");
+    const expected = Buffer.from(parts[3], "base64");
+    return derived.length === expected.length && timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeLogin(value) {
+  const login = String(value || "").trim().toLowerCase();
+  return /^[a-z0-9._-]{3,32}$/.test(login) ? login : null;
+}
+
+function validateNewPassword(password) {
+  return typeof password === "string" && password.length >= 8 && password.length <= 128;
+}
+
+function sha256Hex(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function loadDb() {
+  try {
+    const parsed = JSON.parse(readFileSync(DB_FILE, "utf8"));
+    if (parsed && Array.isArray(parsed.accounts) && Array.isArray(parsed.sessions)) return parsed;
+  } catch {
+    // Файла ещё нет — создадим при первом входе.
+  }
+  return { accounts: [], sessions: [] };
+}
+
+function saveDb(db) {
+  mkdirSync(DATA_DIR, { recursive: true });
+  writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+function ensureOwner(db) {
+  const login = normalizeLogin(process.env.OWNER_LOGIN || "admin") || "admin";
+  const password = process.env.OWNER_PASSWORD || "";
+  if (password && !db.accounts.some((account) => account.login === login)) {
+    db.accounts.push({ login, passwordHash: hashPassword(password), role: "owner", createdAt: Date.now() });
+    saveDb(db);
+  }
+}
+
+function getAuth(req) {
+  const db = loadDb();
+  ensureOwner(db);
+  const match = /^Bearer\s+([A-Za-z0-9_-]{20,200})$/i.exec((req.headers.authorization || "").trim());
+  if (!match) return { db, auth: null };
+  const tokenHash = sha256Hex(match[1]);
+  const session = db.sessions.find((item) => item.tokenHash === tokenHash);
+  if (!session) return { db, auth: null };
+  if (session.expiresAt <= Date.now()) {
+    db.sessions = db.sessions.filter((item) => item.tokenHash !== tokenHash);
+    saveDb(db);
+    return { db, auth: null };
+  }
+  const account = db.accounts.find((item) => item.login === session.login);
+  if (!account) return { db, auth: null };
+  return { db, auth: { login: account.login, role: account.role, tokenHash } };
+}
+
+/* ---------- Вход и аккаунты ---------- */
+
+async function handleLogin(req, res) {
+  let data;
+  try {
+    data = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(res, error?.code === "TOO_LARGE" ? 413 : 400, { error: "Некорректный запрос." });
+  }
+  const db = loadDb();
+  ensureOwner(db);
+  const login = normalizeLogin(data?.login);
+  const password = typeof data?.password === "string" ? data.password : "";
+  if (!login || !password) return sendJson(res, 400, { error: "Введите логин и пароль." });
+
+  const account = db.accounts.find((item) => item.login === login);
+  const valid = account ? verifyPassword(password, account.passwordHash) : false;
+  if (!valid) {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    return sendJson(res, 401, { error: "Неверный логин или пароль." });
+  }
+
+  const token = randomBytes(32).toString("base64url");
+  const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
+  db.sessions = db.sessions.filter((session) => session.expiresAt > now);
+  db.sessions.push({ tokenHash: sha256Hex(token), login: account.login, createdAt: now, expiresAt });
+  saveDb(db);
+  return sendJson(res, 200, { token, user: { login: account.login, role: account.role }, expiresAt });
+}
+
+function handleMe(req, res) {
+  const { auth } = getAuth(req);
+  if (!auth) return sendJson(res, 401, { error: "Требуется вход." });
+  return sendJson(res, 200, { user: { login: auth.login, role: auth.role } });
+}
+
+function handleLogout(req, res) {
+  const { db, auth } = getAuth(req);
+  if (auth) {
+    db.sessions = db.sessions.filter((session) => session.tokenHash !== auth.tokenHash);
+    saveDb(db);
+  }
+  return sendJson(res, 200, { ok: true });
+}
+
+async function handleCreateAccount(req, res) {
+  const { db, auth } = getAuth(req);
+  if (!auth) return sendJson(res, 401, { error: "Требуется вход." });
+  if (auth.role !== "owner") return sendJson(res, 403, { error: "Создавать аккаунты может только владелец." });
+
+  let data;
+  try {
+    data = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(res, error?.code === "TOO_LARGE" ? 413 : 400, { error: "Некорректный запрос." });
+  }
+  const login = normalizeLogin(data?.login);
+  if (!login) {
+    return sendJson(res, 400, { error: "Логин: 3–32 символа. Можно латиницу, цифры, точку, дефис и подчёркивание." });
+  }
+  const password = typeof data?.password === "string" ? data.password : "";
+  if (!validateNewPassword(password)) return sendJson(res, 400, { error: "Пароль должен быть от 8 до 128 символов." });
+  if (db.accounts.some((account) => account.login === login)) {
+    return sendJson(res, 409, { error: "Такой логин уже занят." });
+  }
+
+  db.accounts.push({ login, passwordHash: hashPassword(password), role: "user", createdAt: Date.now() });
+  saveDb(db);
+  return sendJson(res, 201, { ok: true, account: { login, role: "user" } });
+}
+
+async function handleChangePassword(req, res) {
+  const { db, auth } = getAuth(req);
+  if (!auth) return sendJson(res, 401, { error: "Требуется вход." });
+
+  let data;
+  try {
+    data = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(res, error?.code === "TOO_LARGE" ? 413 : 400, { error: "Некорректный запрос." });
+  }
+  const currentPassword = typeof data?.currentPassword === "string" ? data.currentPassword : "";
+  const newPassword = typeof data?.newPassword === "string" ? data.newPassword : "";
+  if (!validateNewPassword(newPassword)) {
+    return sendJson(res, 400, { error: "Новый пароль должен быть от 8 до 128 символов." });
+  }
+  const account = db.accounts.find((item) => item.login === auth.login);
+  if (!account || !verifyPassword(currentPassword, account.passwordHash)) {
+    return sendJson(res, 400, { error: "Текущий пароль указан неверно." });
+  }
+  account.passwordHash = hashPassword(newPassword);
+  db.sessions = db.sessions.filter((session) => session.login !== auth.login || session.tokenHash === auth.tokenHash);
+  saveDb(db);
+  return sendJson(res, 200, { ok: true });
+}
+
+/* ---------- Настройки API и модели ---------- */
+
+function isPrivateOrLocalHost(hostname) {
+  const host = hostname.toLowerCase();
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    return true;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true;
+  if (host.includes(":") || host.startsWith("[")) return true;
+  return false;
+}
+
+function normalizeEndpoint(raw) {
+  let input = String(raw || "").trim();
+  if (!input) input = DEFAULT_ENDPOINT;
+
+  let url;
+  try {
+    url = new URL(input);
+  } catch {
+    return { error: "Некорректный адрес API. Пример: https://api.example.com/v1/responses" };
+  }
+  const localHosts = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+  const isLocal = localHosts.has(url.hostname.toLowerCase());
+  const localHttp = isLocal && url.protocol === "http:";
+  if (url.protocol !== "https:" && !localHttp) {
+    return { error: "Адрес API должен начинаться с https:// (http разрешён только для localhost)." };
+  }
+  if (url.username || url.password) return { error: "В адресе API не должно быть логина и пароля." };
+  if (!isLocal && isPrivateOrLocalHost(url.hostname)) return { error: "Укажите публичный адрес API." };
+
+  let pathname = url.pathname.replace(/\/+$/, "");
+  let format = "responses";
+  if (/\/chat\/completions$/i.test(pathname)) format = "chat";
+  else if (/\/responses$/i.test(pathname)) format = "responses";
+  else pathname += "/responses";
+
+  url.pathname = pathname;
+  url.hash = "";
+  const endpoint = url.toString();
+  const modelsUrl = new URL(endpoint);
+  modelsUrl.pathname = pathname.replace(/\/(chat\/completions|responses)$/i, "/models");
+  modelsUrl.hash = "";
+  return { endpoint, modelsUrl: modelsUrl.toString(), format };
+}
+
+function resolveConfig(settings, env) {
+  const source = settings && typeof settings === "object" ? settings : {};
+  const normalized = normalizeEndpoint(typeof source.endpoint === "string" ? source.endpoint : "");
+  if (normalized.error) return normalized;
+
+  const userKey = typeof source.apiKey === "string" ? source.apiKey.trim() : "";
+  if (userKey && (userKey.length < 8 || userKey.length > 512 || /[\r\n\0]/.test(userKey))) {
+    return { error: "Некорректный ключ API." };
+  }
+  const requestedModel = typeof source.model === "string" ? source.model.trim() : "";
+  const model = requestedModel || DEFAULT_MODEL;
+  if (model.length > 160 || /[\r\n\0]/.test(model)) return { error: "Некорректный ID модели." };
+
+  const isDefaultEndpoint = normalized.endpoint === DEFAULT_ENDPOINT;
+  const isDefaultModel = model === DEFAULT_MODEL;
+  const serverKey = env.API_KEY || "";
+  if (!userKey) {
+    if (!isDefaultEndpoint || !isDefaultModel) {
+      return { error: "Для своего адреса API или своей модели укажите свой ключ API в настройках." };
+    }
+    if (!serverKey) return { error: "Ключ API не настроен. Укажите свой ключ в настройках." };
+  }
+  return {
+    endpoint: normalized.endpoint,
+    modelsUrl: normalized.modelsUrl,
+    format: normalized.format,
+    model,
+    apiKey: userKey || serverKey,
+    usingServerKey: !userKey,
+  };
+}
+
+function upstreamErrorMessage(status, kind = "chat") {
+  if (status === 401 || status === 403) {
+    return `Сервис модели отклонил запрос (код ${status}). Проверьте ключ API и доступ к модели.`;
+  }
+  if (status === 404) {
+    return kind === "models"
+      ? "Список моделей недоступен по этому адресу (код 404). Введите ID модели вручную."
+      : "Адрес API не найден (код 404). Проверьте эндпоинт в настройках.";
+  }
+  if (status === 429) return "Слишком много запросов. Подождите немного и повторите.";
+  if (status === 400 || status === 422) {
+    return kind === "models"
+      ? `Сервис отклонил запрос списка моделей (код ${status}). Проверьте ключ и адрес API.`
+      : `Сервис модели отклонил запрос (код ${status}). Проверьте ID модели, ключ и адрес API.`;
+  }
+  return `Сервис модели временно недоступен (код ${status}). Попробуйте ещё раз.`;
+}
+
+function extractModelIds(payload) {
+  let list = [];
+  if (Array.isArray(payload)) list = payload;
+  else if (Array.isArray(payload?.data)) list = payload.data;
+  else if (Array.isArray(payload?.models)) list = payload.models;
+  else if (Array.isArray(payload?.data?.models)) list = payload.data.models;
+  const ids = list
+    .map((item) => (typeof item === "string" ? item : item && (item.id || item.name || item.model)))
+    .filter((id) => typeof id === "string" && id.trim())
+    .map((id) => id.trim());
+  return [...new Set(ids)].sort((a, b) => a.localeCompare(b)).slice(0, 500);
+}
+
+async function handleModels(req, res) {
+  const { auth } = getAuth(req);
+  if (!auth) return sendJson(res, 401, { error: "Требуется вход." });
+
+  let data;
+  try {
+    data = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(res, error?.code === "TOO_LARGE" ? 413 : 400, { error: "Некорректный запрос." });
+  }
+  const config = resolveConfig(data?.settings, process.env);
+  if (config.error) return sendJson(res, 400, { error: config.error });
+
+  let upstream;
+  try {
+    upstream = await fetch(config.modelsUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        "User-Agent": UPSTREAM_USER_AGENT,
+        "x-openai-actor-authorization": UPSTREAM_ACTOR,
+        Accept: "application/json",
+      },
+    });
+  } catch (error) {
+    console.error("Ошибка запроса списка моделей:", error?.message || error);
+    return sendJson(res, 502, { error: "Не удалось подключиться к API. Проверьте адрес и доступность сервиса." });
+  }
+  if (!upstream.ok) {
+    const detail = await upstream.text().catch(() => "");
+    console.error("API списка моделей вернул ошибку:", upstream.status, detail.slice(0, 400));
+    return sendJson(res, 502, { error: upstreamErrorMessage(upstream.status, "models") });
+  }
+
+  let payload;
+  try {
+    payload = await upstream.json();
+  } catch {
+    return sendJson(res, 502, { error: "Сервис вернул список моделей в неизвестном формате. Введите ID модели вручную." });
+  }
+  return sendJson(res, 200, {
+    models: extractModelIds(payload),
+    endpoint: config.endpoint,
+    format: config.format,
+    usingServerKey: config.usingServerKey,
+  });
+}
+
+/* ---------- Чат и поток ---------- */
+
 function normalizeMessages(value) {
-  if (!Array.isArray(value) || value.length === 0) {
-    return { error: "Нет сообщений для отправки." };
-  }
-  if (value.length > MAX_MESSAGES) {
-    return { error: "Слишком длинная история. Начните новый чат." };
-  }
+  if (!Array.isArray(value) || value.length === 0) return { error: "Нет сообщений для отправки." };
+  if (value.length > MAX_MESSAGES) return { error: "Слишком длинная история. Начните новый чат." };
 
   const messages = [];
   let total = 0;
@@ -156,52 +492,36 @@ function normalizeMessages(value) {
     if (!item || (item.role !== "user" && item.role !== "assistant")) {
       return { error: "Некорректная роль сообщения." };
     }
-    if (typeof item.content !== "string") {
-      return { error: "Некорректный текст сообщения." };
-    }
+    if (typeof item.content !== "string") return { error: "Некорректный текст сообщения." };
     const content = item.content.trim();
     if (!content) return { error: "Пустое сообщение." };
     if (content.length > MAX_MESSAGE_CHARS) {
       return { error: `Сообщение слишком длинное (максимум ${MAX_MESSAGE_CHARS} символов).` };
     }
     total += content.length;
-    if (total > MAX_TOTAL_CHARS) {
-      return { error: "Слишком длинная история. Начните новый чат." };
-    }
+    if (total > MAX_TOTAL_CHARS) return { error: "Слишком длинная история. Начните новый чат." };
     messages.push({ role: item.role, content });
   }
-
   if (messages[messages.length - 1].role !== "user") {
     return { error: "Последнее сообщение должно быть от пользователя." };
   }
   return { messages };
 }
 
-function upstreamMessage(status) {
-  if (status === 401 || status === 403) {
-    return `Сервис модели отклонил запрос (код ${status}). Проверьте ключ и заголовки доступа.`;
-  }
-  if (status === 429) {
-    return "Слишком много запросов. Подождите немного и повторите.";
-  }
-  if (status === 400 || status === 422) {
-    return `Сервис модели отклонил запрос (код ${status}). Попробуйте начать новый чат.`;
-  }
-  return `Сервис модели временно недоступен (код ${status}). Попробуйте ещё раз.`;
-}
-
-// Преобразует SSE от API в NDJSON: {"type":"delta","delta":"..."} и {"type":"done"}.
-function createEventStream() {
+function createEventStream(format) {
   const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
+  const encode = new TextEncoder();
   let buffer = "";
   let dataLines = [];
   let emitted = false;
   let finished = false;
   let failed = false;
 
-  const send = (controller, event) => {
-    controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
+  const send = (controller, event) => controller.enqueue(encode.encode(JSON.stringify(event) + "\n"));
+  const fail = (controller, detail) => {
+    failed = true;
+    if (detail) console.error("API сообщил об ошибке в потоке:", String(detail).slice(0, 500));
+    send(controller, { type: "error", error: "Модель не смогла завершить ответ. Проверьте настройки и попробуйте ещё раз." });
   };
 
   const dispatch = (controller, payload) => {
@@ -212,11 +532,36 @@ function createEventStream() {
       send(controller, { type: "done" });
       return;
     }
-
     let event;
     try {
       event = JSON.parse(data);
     } catch {
+      return;
+    }
+
+    if (format === "chat") {
+      if (event.error) {
+        fail(controller, event.error.message || event.error);
+        return;
+      }
+      const choice = Array.isArray(event.choices) ? event.choices[0] : null;
+      const delta = choice?.delta?.content ?? choice?.message?.content;
+      if (typeof delta === "string" && delta) {
+        emitted = true;
+        send(controller, { type: "delta", delta });
+      } else if (Array.isArray(delta)) {
+        for (const part of delta) {
+          const text = typeof part === "string" ? part : part?.text;
+          if (typeof text === "string" && text) {
+            emitted = true;
+            send(controller, { type: "delta", delta: text });
+          }
+        }
+      }
+      if (choice?.finish_reason) {
+        finished = true;
+        send(controller, { type: "done" });
+      }
       return;
     }
 
@@ -229,10 +574,7 @@ function createEventStream() {
       finished = true;
       send(controller, { type: "done" });
     } else if (event.type === "response.failed" || event.type === "error") {
-      failed = true;
-      const detail = event.response?.error?.message || event.error?.message || event.message || "";
-      console.error("API сообщил об ошибке в потоке:", String(detail).slice(0, 500));
-      send(controller, { type: "error", error: "Модель не смогла завершить ответ. Попробуйте ещё раз." });
+      fail(controller, event.response?.error?.message || event.error?.message || event.message || "");
     }
   };
 
@@ -247,9 +589,7 @@ function createEventStream() {
       return;
     }
     if (line.startsWith(":")) return;
-    if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).replace(/^ /, ""));
-    }
+    if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
   };
 
   return new TransformStream({
@@ -277,45 +617,52 @@ function createEventStream() {
         finished = true;
         send(controller, { type: "done" });
       } else {
-        failed = true;
-        send(controller, { type: "error", error: "Модель вернула пустой ответ. Попробуйте ещё раз." });
+        fail(controller, "");
       }
     },
   });
 }
 
 async function handleChat(req, res) {
-  const apiKey = process.env.API_KEY;
-  if (!apiKey) {
-    return sendJson(res, 500, {
-      error: "Сервер не настроен: добавьте API_KEY в переменные окружения.",
-    });
-  }
+  const { auth } = getAuth(req);
+  if (!auth) return sendJson(res, 401, { error: "Требуется вход." });
 
   let data;
   try {
     data = await readJsonBody(req);
   } catch (error) {
-    if (error?.code === "TOO_LARGE") {
-      return sendJson(res, 413, { error: "Слишком большой запрос." });
-    }
+    if (error?.code === "TOO_LARGE") return sendJson(res, 413, { error: "Слишком большой запрос." });
     return sendJson(res, 400, { error: "Некорректный JSON в запросе." });
   }
-
   const normalized = normalizeMessages(data?.messages);
-  if (normalized.error) {
-    return sendJson(res, 400, { error: normalized.error });
-  }
+  if (normalized.error) return sendJson(res, 400, { error: normalized.error });
+  const config = resolveConfig(data?.settings, process.env);
+  if (config.error) return sendJson(res, 400, { error: config.error });
 
-  const input = normalized.messages.map((message) => ({
-    role: message.role,
-    content: [
-      {
-        type: message.role === "assistant" ? "output_text" : "input_text",
-        text: message.content,
-      },
-    ],
-  }));
+  const messages = normalized.messages;
+  let upstreamBody;
+  if (config.format === "chat") {
+    upstreamBody = {
+      model: config.model,
+      messages: [{ role: "system", content: INSTRUCTIONS }, ...messages],
+      stream: true,
+    };
+  } else {
+    upstreamBody = {
+      model: config.model,
+      input: messages.map((message) => ({
+        role: message.role,
+        content: [
+          {
+            type: message.role === "assistant" ? "output_text" : "input_text",
+            text: message.content,
+          },
+        ],
+      })),
+      stream: true,
+      instructions: INSTRUCTIONS,
+    };
+  }
 
   const abort = new AbortController();
   res.on("close", () => {
@@ -324,35 +671,28 @@ async function handleChat(req, res) {
 
   let upstream;
   try {
-    upstream = await fetch(API_URL, {
+    upstream = await fetch(config.endpoint, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${config.apiKey}`,
         "Content-Type": "application/json",
         "User-Agent": UPSTREAM_USER_AGENT,
         "x-openai-actor-authorization": UPSTREAM_ACTOR,
         Accept: "text/event-stream",
       },
-      body: JSON.stringify({
-        model: MODEL,
-        input,
-        stream: true,
-        instructions: INSTRUCTIONS,
-      }),
+      body: JSON.stringify(upstreamBody),
       signal: abort.signal,
     });
   } catch (error) {
     if (abort.signal.aborted) return;
     console.error("Ошибка связи с API:", error?.message || error);
-    return sendJson(res, 502, {
-      error: "Не удалось связаться с сервисом модели. Попробуйте позже.",
-    });
+    return sendJson(res, 502, { error: "Не удалось подключиться к API. Проверьте адрес и доступность сервиса." });
   }
 
   if (!upstream.ok || !upstream.body) {
     const detail = await upstream.text().catch(() => "");
-    console.error("API вернул ошибку:", upstream.status, detail.slice(0, 600));
-    return sendJson(res, 502, { error: upstreamMessage(upstream.status) });
+    console.error("API вернул ошибку:", upstream.status, detail.slice(0, 500));
+    return sendJson(res, 502, { error: upstreamErrorMessage(upstream.status) });
   }
 
   res.writeHead(200, {
@@ -364,7 +704,7 @@ async function handleChat(req, res) {
   if (typeof res.flushHeaders === "function") res.flushHeaders();
 
   try {
-    const reader = upstream.body.pipeThrough(createEventStream()).getReader();
+    const reader = upstream.body.pipeThrough(createEventStream(config.format)).getReader();
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -379,6 +719,22 @@ async function handleChat(req, res) {
   }
 }
 
+/* ---------- Маршрутизация ---------- */
+
+async function handleApi(req, res, url) {
+  const pathName = url.pathname;
+  const method = req.method;
+
+  if (pathName === "/api/auth/login") return method === "POST" ? handleLogin(req, res) : methodNotAllowed(res, "POST");
+  if (pathName === "/api/auth/me") return method === "GET" ? handleMe(req, res) : methodNotAllowed(res, "GET");
+  if (pathName === "/api/auth/logout") return method === "POST" ? handleLogout(req, res) : methodNotAllowed(res, "POST");
+  if (pathName === "/api/auth/password") return method === "POST" ? handleChangePassword(req, res) : methodNotAllowed(res, "POST");
+  if (pathName === "/api/accounts") return method === "POST" ? handleCreateAccount(req, res) : methodNotAllowed(res, "POST");
+  if (pathName === "/api/models") return method === "POST" ? handleModels(req, res) : methodNotAllowed(res, "POST");
+  if (pathName === "/api/chat") return method === "POST" ? handleChat(req, res) : methodNotAllowed(res, "POST");
+  return sendJson(res, 404, { error: "Не найдено." });
+}
+
 const server = http.createServer((req, res) => {
   let url;
   try {
@@ -387,20 +743,17 @@ const server = http.createServer((req, res) => {
     return notFound(res);
   }
 
-  if (url.pathname === "/api/chat") {
-    if (req.method !== "POST") {
-      return sendJson(res, 405, { error: "Метод не поддерживается." }, { Allow: "POST" });
+  if (url.pathname.startsWith("/api/")) {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { Allow: "GET, POST, OPTIONS" });
+      return res.end();
     }
-    handleChat(req, res).catch((error) => {
-      console.error("Необработанная ошибка:", error?.message || error);
-      if (!res.headersSent) sendJson(res, 500, { error: "Внутренняя ошибка сервера." });
+    handleApi(req, res, url).catch((error) => {
+      console.error("Ошибка API:", error?.message || error);
+      if (!res.headersSent) sendJson(res, 500, { error: "Внутренняя ошибка сервера. Попробуйте ещё раз." });
       else res.end();
     });
     return;
-  }
-
-  if (url.pathname.startsWith("/api/")) {
-    return sendJson(res, 404, { error: "Не найдено." });
   }
 
   serveStatic(req, res, url.pathname);
@@ -409,4 +762,5 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`Чат запущен: http://localhost:${PORT}`);
   if (!process.env.API_KEY) console.warn("Внимание: API_KEY не задан.");
+  if (!process.env.OWNER_PASSWORD) console.warn("Внимание: OWNER_PASSWORD не задан.");
 });
